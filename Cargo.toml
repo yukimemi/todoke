@@ -36,7 +36,7 @@ clap_complete = "4.6.12"
 directories = "6.0.0"
 kaishin = "0.7.5"
 nvim-rs = { version = "0.10.0", features = ["use_tokio"] }
-owo-colors = "4.4.0"
+owo-colors = "4.4.1"
 regex = "1.13.2"
 serde = { version = "1.0.229", features = ["derive"] }
 shlex = "1.3"
