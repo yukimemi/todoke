@@ -613,7 +613,11 @@ pub fn prerender_file(path: &Path) -> Result<String> {
     match load_shared(teravars::ConfigSource::path(path)) {
         Ok(loaded) => Ok(loaded.rendered_root().expect("single root").to_owned()),
         Err(err) if include_compat_error(&err) => {
-            Ok(load_file(path, &mut HashSet::new(), true)?.rendered)
+            let rendered = load_file(path, &mut HashSet::new(), true)?.rendered;
+            if let Err(err) = toml::from_str::<toml::Table>(&rendered) {
+                eprintln!("warning: the rendered config is not valid TOML: {err}");
+            }
+            Ok(rendered)
         }
         Err(err) => Err(err),
     }
