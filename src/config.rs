@@ -446,32 +446,82 @@ pub fn resolve_path(explicit: Option<&Path>) -> Result<PathBuf> {
 pub fn load(explicit: Option<&Path>) -> Result<ResolvedConfig> {
     let path = resolve_path(explicit)?;
     if !path.exists() {
-        let rendered = prerender(DEFAULT_CONFIG_TOML)
-            .context("Tera pre-render failed for embedded default TOML")?;
-        let raw: Config =
-            toml::from_str(&rendered).context("failed to parse embedded default TOML")?;
-        return ResolvedConfig::compile(raw);
+        return load_from_str(DEFAULT_CONFIG_TOML);
     }
-
-    let loaded = load_file(&path, &mut HashSet::new())?;
-    let raw: Config = if loaded.has_includes {
-        loaded.table.try_into()
-    } else {
-        // Parse the text rather than the table: the error then carries the
-        // line and column of the offending value.
-        toml::from_str(&loaded.rendered)
+    let loaded = load_shared(teravars::ConfigSource::path(path.as_path()));
+    let raw = match loaded {
+        Ok(loaded) => parse_shared(loaded),
+        Err(err) if include_compat_error(&err) => {
+            let loaded = load_file(&path, &mut HashSet::new(), false)?;
+            if !loaded.compat_include {
+                return Err(err);
+            }
+            loaded.table.try_into().context("failed to parse TOML")
+        }
+        Err(err) => return Err(err),
     }
     .with_context(|| format!("failed to parse TOML at {}", path.display()))?;
-
     ResolvedConfig::compile(raw)
 }
 
+fn include_compat_error(err: &anyhow::Error) -> bool {
+    matches!(
+        err.downcast_ref::<teravars::Error>(),
+        Some(teravars::Error::Io(_) | teravars::Error::Extract(_))
+    )
+}
+
 /// Alternative loader that parses from an explicit string (useful for tests).
-#[allow(dead_code)]
 pub fn load_from_str(text: &str) -> Result<ResolvedConfig> {
-    let rendered = prerender(text).context("Tera pre-render failed")?;
-    let raw: Config = toml::from_str(&rendered).context("failed to parse TOML")?;
-    ResolvedConfig::compile(raw)
+    let loaded = load_shared(teravars::ConfigSource::string("<config>", text))?;
+    ResolvedConfig::compile(parse_shared(loaded)?)
+}
+
+fn parse_shared(loaded: teravars::RenderedConfig) -> Result<Config> {
+    if loaded.sources.len() == 1 {
+        toml::from_str(loaded.rendered_root().expect("single root"))
+    } else {
+        loaded.merged.config.try_into()
+    }
+    .context("failed to parse TOML")
+}
+
+fn load_shared(source: teravars::ConfigSource<'_>) -> Result<teravars::RenderedConfig> {
+    let mut context = teravars::Context::new();
+    context.insert("env", &std::env::vars().collect::<HashMap<_, _>>());
+    let options = crate::template::dispatch_load_options();
+    let loaded = teravars::load_merged_rendered_with(
+        [source],
+        &mut crate::template::new_engine(),
+        &context,
+        &options,
+    )
+    .map_err(|err| {
+        let prefix = match &err {
+            teravars::Error::IncludeCycle { .. } => "config file is included more than once",
+            teravars::Error::Io(_) => "failed to read config file included from config",
+            teravars::Error::Extract(message) if message.contains("`include`") => {
+                "invalid `include`"
+            }
+            teravars::Error::Extract(_) | teravars::Error::Toml(_) => "failed to parse TOML",
+            _ => "Tera pre-render failed",
+        };
+        anyhow::Error::new(err).context(prefix)
+    })?;
+    let mut identities = HashSet::new();
+    for path in loaded
+        .sources
+        .iter()
+        .filter_map(|source| source.id.as_path())
+    {
+        if !identities.insert(same_file::Handle::from_path(path)?) {
+            return Err(anyhow!(
+                "config file is included more than once: {}",
+                path.display()
+            ));
+        }
+    }
+    Ok(loaded)
 }
 
 /// A config file after its includes were applied.
@@ -480,7 +530,7 @@ struct Loaded {
     rendered: String,
     /// The included files, in order, with this file merged on top.
     table: toml::Table,
-    has_includes: bool,
+    compat_include: bool,
 }
 
 /// Load `path` and the files its root-level `include = [...]` names.
@@ -494,9 +544,14 @@ struct Loaded {
 /// Relative include paths resolve against the including file's directory.
 /// A file may be loaded only once per config: that rules out cycles, and a
 /// file reached twice would append its rules twice.
-fn load_file(path: &Path, visited: &mut HashSet<PathBuf>) -> Result<Loaded> {
-    let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-    if !visited.insert(canonical) {
+fn load_file(
+    path: &Path,
+    visited: &mut HashSet<same_file::Handle>,
+    show_only: bool,
+) -> Result<Loaded> {
+    let identity = same_file::Handle::from_path(path)
+        .with_context(|| format!("failed to read config file: {}", path.display()))?;
+    if !visited.insert(identity) {
         return Err(anyhow!(
             "config file is included more than once (include cycle or duplicate): {}",
             path.display()
@@ -509,16 +564,18 @@ fn load_file(path: &Path, visited: &mut HashSet<PathBuf>) -> Result<Loaded> {
     let include = extract_include(&text).with_context(include_context)?;
 
     let mut table = toml::Table::new();
-    let mut has_includes = false;
+    let mut compat_include = false;
     let mut include_toml = None;
     if let Some(include) = include {
-        has_includes = !include.paths.is_empty();
         let mut rendered_paths = Vec::with_capacity(include.paths.len());
         for entry in include.paths {
-            let rendered = prerender(&entry).with_context(include_context)?;
+            let rendered =
+                prerender_with(&entry, toml::Table::new(), None).with_context(include_context)?;
             let target = resolve_include(path, &rendered).with_context(include_context)?;
-            let loaded = load_file(&target, visited)
+            compat_include |= rendered.starts_with("~/") || rendered.contains('\\');
+            let loaded = load_file(&target, visited, false)
                 .with_context(|| format!("included from {}", path.display()))?;
+            compat_include |= loaded.compat_include;
             teravars::deep_merge(&mut table, loaded.table);
             rendered_paths.push(toml::Value::String(rendered));
         }
@@ -534,22 +591,32 @@ fn load_file(path: &Path, visited: &mut HashSet<PathBuf>) -> Result<Loaded> {
     };
     let rendered = prerender_with(&text, inherited, include_toml.as_deref())
         .with_context(|| format!("Tera pre-render failed for {}", path.display()))?;
-    let mut own: toml::Table = toml::from_str(&rendered)
-        .with_context(|| format!("failed to parse TOML at {}", path.display()))?;
+    let mut own: toml::Table = if show_only {
+        toml::Table::new()
+    } else {
+        toml::from_str(&rendered)
+            .with_context(|| format!("failed to parse TOML at {}", path.display()))?
+    };
     own.remove("include");
     teravars::deep_merge(&mut table, own);
 
     Ok(Loaded {
         rendered,
         table,
-        has_includes,
+        compat_include,
     })
 }
 
 /// The text of `path` after pre-render, with the `[vars]` of its includes in
 /// scope (what `todoke config show --rendered` prints).
 pub fn prerender_file(path: &Path) -> Result<String> {
-    Ok(load_file(path, &mut HashSet::new())?.rendered)
+    match load_shared(teravars::ConfigSource::path(path)) {
+        Ok(loaded) => Ok(loaded.rendered_root().expect("single root").to_owned()),
+        Err(err) if include_compat_error(&err) => {
+            Ok(load_file(path, &mut HashSet::new(), true)?.rendered)
+        }
+        Err(err) => Err(err),
+    }
 }
 
 struct Include {
@@ -656,33 +723,15 @@ fn resolve_include(including: &Path, entry: &str) -> Result<PathBuf> {
     })
 }
 
-/// Pre-render the TOML text through Tera so users can use structural
-/// conditionals like `{% if vars.use_neovide %}[editors.X]...{% endif %}` or
-/// value-level expressions like `command = "{{ vars.gui }}"`.
-///
-/// The context exposes:
-/// - `vars.*` — extracted from the raw text's `[vars]` / `[vars.*]` sections
-///   via a lightweight line scan (so we can populate vars without having to
-///   parse the whole — still-templated — file as valid TOML yet).
-/// - `env.*` — process env vars.
-/// - `is_windows()` / `is_linux()` / `is_mac()` — provided by [`teravars`].
-/// - Dispatch-time placeholders (`file_path`, `group`, `rule`, …) are inserted
-///   as self-referential strings (`"{{ group }}"`) so those tokens pass
-///   through pre-render unchanged and get rendered later with real values in
-///   [`crate::dispatcher`].
-///
-/// `cap` / `passthrough` can't use the self-referential-placeholder trick
-/// (they're accessed via subscript / attribute / filter), so instead any
-/// `{{ … }}` expression referencing them is hidden from the render pass and
-/// restored afterwards — see [`defer_dispatch_exprs`].
+/// Render the embedded config through the same loader used for dispatch.
 pub fn prerender(text: &str) -> Result<String> {
-    prerender_with(text, toml::Table::new(), None)
+    let mut loaded = load_shared(teravars::ConfigSource::string("<config>", text))?;
+    Ok(loaded.sources.pop().expect("single root").rendered)
 }
 
-/// [`prerender`] with the `[vars]` of included files in scope; the text's own
-/// `[vars]` are merged over them.
+/// Compatibility renderer for paths and invalid TOML that v0.7 cannot load.
 fn prerender_with(text: &str, mut vars: toml::Table, include_toml: Option<&str>) -> Result<String> {
-    teravars::deep_merge(&mut vars, extract_vars(text).into_iter().collect());
+    teravars::deep_merge(&mut vars, teravars::extract_vars(text)?);
 
     let mut tera = crate::template::new_engine();
     let mut ctx = teravars::Context::new();
@@ -696,43 +745,9 @@ fn prerender_with(text: &str, mut vars: toml::Table, include_toml: Option<&str>)
     let env_map: HashMap<String, String> = std::env::vars().collect();
     ctx.insert("env", &env_map);
 
-    // Self-referential placeholders keep dispatch-time tokens intact.
-    for name in [
-        "input",
-        "input_type",
-        "file_path",
-        "file_dir",
-        "file_name",
-        "file_stem",
-        "file_ext",
-        "url_scheme",
-        "url_host",
-        "url_port",
-        "url_path",
-        "url_query",
-        "url_fragment",
-        "command_path",
-        "command_dir",
-        "command_name",
-        "command_stem",
-        "command_ext",
-        "cwd",
-        "group",
-        "rule",
-    ] {
-        ctx.insert(name, &format!("{{{{ {name} }}}}"));
-    }
-
-    // Defer dispatch-time-only expressions (`cap` / `passthrough`) so pre-render
-    // doesn't try to resolve them against an undefined variable and fail — they
-    // survive verbatim and are rendered later with real values at dispatch.
     let protected = defer_dispatch_exprs(text);
 
-    // teravars::Engine::render already flattens Tera's nested error chain into
-    // a single message (its resilience feature), so the underlying line/column
-    // cause reaches the user without walking Error::source by hand here. No
-    // extra `.context()` — both callers (`load` / `load_from_str`) already add
-    // the "Tera pre-render failed" prefix, so adding it here too doubles it.
+    // Preserve the full expression for the later dispatch pass.
     crate::template::render(&mut tera, &protected, &ctx).map(|rendered| restore_deferred(&rendered))
 }
 
@@ -742,30 +757,23 @@ fn prerender_with(text: &str, mut vars: toml::Table, include_toml: Option<&str>)
 const DEFER_OPEN: &str = "\u{E000}";
 const DEFER_CLOSE: &str = "\u{E001}";
 
-/// Neutralize `{{ … }}` value expressions that reference dispatch-time-only
-/// variables (`cap` / `passthrough`) so [`prerender`] leaves them literal for
-/// the dispatch pass to render.
-///
-/// Unlike the scalar dispatch tokens (`group`, `file_path`, …), which survive
-/// pre-render via self-referential placeholders, `cap` / `passthrough` are
-/// accessed through subscript / attribute / filter (`cap["1"]`, `cap.name`,
-/// `passthrough | join`) — the placeholder trick can't reproduce those, so we
-/// hide the whole expression behind private-use sentinels and restore it with
-/// [`restore_deferred`] after rendering.
-///
-/// Scope: only `{{ … }}` value expressions are deferred. `{% for p in
-/// passthrough %}` / `{% if … %}` control blocks that reference dispatch-only
-/// vars would need block-level handling and are out of scope here (see #95).
-/// False positives (e.g. `{{ vars.cap }}`) are harmless: those vars are also
-/// present at dispatch, so deferral just moves the render one phase later.
+/// Preserve whole runtime expressions in the diagnostic/legacy-path renderer.
+/// The shared loader handles deferral for normal configs.
 fn defer_dispatch_exprs(text: &str) -> String {
     // Compiled once — pre-render is cold, but a `OnceLock` static avoids
     // recompiling on every config load and matches `input.rs`'s pattern.
     static MUSTACHE: OnceLock<Regex> = OnceLock::new();
     static DISPATCH_REF: OnceLock<Regex> = OnceLock::new();
     let mustache = MUSTACHE.get_or_init(|| Regex::new(r"(?s)\{\{.*?\}\}").expect("static regex"));
-    let dispatch_ref =
-        DISPATCH_REF.get_or_init(|| Regex::new(r"\b(?:cap|passthrough)\b").expect("static regex"));
+    let dispatch_ref = DISPATCH_REF.get_or_init(|| {
+        Regex::new(&format!(
+            r"\b(?:{})\b",
+            crate::template::dispatch_names()
+                .collect::<Vec<_>>()
+                .join("|")
+        ))
+        .expect("static regex")
+    });
     mustache
         .replace_all(text, |caps: &regex::Captures| {
             // `replace_all`'s closure `Replacer` is higher-ranked over the
@@ -786,49 +794,6 @@ fn defer_dispatch_exprs(text: &str) -> String {
 /// Restore the `{{`/`}}` delimiters hidden by [`defer_dispatch_exprs`].
 fn restore_deferred(text: &str) -> String {
     text.replace(DEFER_OPEN, "{{").replace(DEFER_CLOSE, "}}")
-}
-
-/// Scan raw text for `[vars]` / `[vars.*]` sections and parse them as TOML.
-/// Tera block lines (`{% … %}`) that may live in between sections are
-/// stripped before parsing. Any parse failure yields an empty map so the
-/// later pre-render pass can surface a clearer error.
-fn extract_vars(text: &str) -> BTreeMap<String, toml::Value> {
-    let mut buf = String::new();
-    let mut in_vars = false;
-    for line in text.lines() {
-        let tr = line.trim_start();
-        if let Some(rest) = tr.strip_prefix('[') {
-            // Parse out the section name up to the closing ']'. Handles both
-            // `[vars]` and `[vars.sub]`; ignores `[[array_of_tables]]`.
-            let is_aot = rest.starts_with('[');
-            let inner = rest
-                .trim_start_matches('[')
-                .split(']')
-                .next()
-                .unwrap_or("")
-                .trim();
-            in_vars = !is_aot && (inner == "vars" || inner.starts_with("vars."));
-        }
-        if in_vars {
-            buf.push_str(line);
-            buf.push('\n');
-        }
-    }
-    if buf.is_empty() {
-        return BTreeMap::new();
-    }
-    // Drop any Tera control blocks that slipped into buf between a [vars*]
-    // section and the next section header; they are not valid TOML.
-    let tera_block = Regex::new(r"(?s)\{%.*?%\}").expect("static regex");
-    let cleaned = tera_block.replace_all(&buf, "");
-    #[derive(Deserialize, Default)]
-    struct VarsOnly {
-        #[serde(default)]
-        vars: BTreeMap<String, toml::Value>,
-    }
-    toml::from_str::<VarsOnly>(&cleaned)
-        .map(|w| w.vars)
-        .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -1456,6 +1421,75 @@ command = "echo"
         )]);
         let cfg = load(Some(&dir.join("todoke.toml"))).unwrap();
         assert_eq!(cfg.raw.todoke["x"].command, "echo");
+    }
+
+    #[test]
+    fn include_accepts_trailing_tera_comment() {
+        let dir = config_dir(&[
+            (
+                "todoke.toml",
+                "include = [\"a.toml\"] {# local settings #}\n",
+            ),
+            ("a.toml", "[todoke.x]\ncommand = \"echo\"\n"),
+        ]);
+        let path = dir.join("todoke.toml");
+        assert_eq!(load(Some(&path)).unwrap().raw.todoke["x"].command, "echo");
+    }
+
+    #[test]
+    fn include_rejects_hard_link_duplicates() {
+        let dir = config_dir(&[
+            ("todoke.toml", "include = [\"a.toml\", \"b.toml\"]\n"),
+            ("a.toml", "[todoke.x]\ncommand = \"echo\"\n"),
+        ]);
+        std::fs::hard_link(dir.join("a.toml"), dir.join("b.toml")).unwrap();
+        let err = format!("{:#}", load(Some(&dir.join("todoke.toml"))).unwrap_err());
+        assert!(err.contains("included more than once"), "{err}");
+    }
+
+    #[test]
+    fn rendered_invalid_toml_retains_inherited_vars_and_runtime_expression() {
+        let dir = config_dir(&[
+            (
+                "todoke.toml",
+                r#"include = ["a.toml"]
+[todoke.x]
+command = "{{ vars.cmd }}"
+listen = "{{ group ~ vars.cmd }}"
+invalid = ???
+"#,
+            ),
+            ("a.toml", "[vars]\ncmd = \"echo\"\n"),
+        ]);
+        let path = dir.join("todoke.toml");
+        assert!(load(Some(&path)).is_err());
+        let rendered = prerender_file(&path).unwrap();
+        assert!(rendered.contains("command = \"echo\""), "{rendered}");
+        assert!(rendered.contains("{{ group ~ vars.cmd }}"), "{rendered}");
+        assert!(rendered.contains("invalid = ???"), "{rendered}");
+    }
+
+    #[test]
+    fn mixed_dispatch_expression_retains_load_bindings() {
+        let cfg = load_from_str(
+            r#"
+[vars]
+suffix = "ok"
+[todoke.x]
+command = "echo"
+listen = "{{ group ~ vars.suffix }}"
+"#,
+        )
+        .unwrap();
+        let template = cfg.raw.todoke["x"].listen.as_deref().unwrap();
+        assert_eq!(template, "{{ group ~ vars.suffix }}");
+        let mut ctx = teravars::Context::new();
+        ctx.insert("vars", &cfg.raw.vars);
+        ctx.insert("group", "g-");
+        assert_eq!(
+            crate::template::render(&mut crate::template::new_engine(), template, &ctx).unwrap(),
+            "g-ok"
+        );
     }
 
     #[test]
