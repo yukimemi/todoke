@@ -450,18 +450,59 @@ pub fn load(explicit: Option<&Path>) -> Result<ResolvedConfig> {
     }
     let loaded = load_shared(teravars::ConfigSource::path(path.as_path()));
     let raw = match loaded {
-        Ok(loaded) => parse_shared(loaded),
-        Err(err) if include_compat_error(&err) => {
-            let loaded = load_file(&path, &mut HashSet::new(), false)?;
-            if !loaded.compat_include {
-                return Err(err);
-            }
-            loaded.table.try_into().context("failed to parse TOML")
+        Ok(loaded) if needs_compatibility(&loaded)? => {
+            load_file(&path, &mut HashSet::new(), false)?
+                .table
+                .try_into()
+                .context("failed to parse TOML")
         }
-        Err(err) => return Err(err),
+        Ok(loaded) => parse_shared(loaded),
+        Err(err) => match load_file(&path, &mut HashSet::new(), false) {
+            Ok(loaded) if loaded.compat_include => {
+                loaded.table.try_into().context("failed to parse TOML")
+            }
+            Err(compat_err) if include_compat_error(&err) => return Err(compat_err),
+            _ => return Err(err),
+        },
     }
     .with_context(|| format!("failed to parse TOML at {}", path.display()))?;
     ResolvedConfig::compile(raw)
+}
+
+// v0.7 does not expand ~, and defers mixed expressions without capturing
+// the bindings in scope when each source was rendered.
+fn needs_compatibility(loaded: &teravars::RenderedConfig) -> Result<bool> {
+    for source in &loaded.sources {
+        let table: toml::Table = toml::from_str(&source.rendered)?;
+        if table
+            .get("include")
+            .and_then(toml::Value::as_array)
+            .is_some_and(|paths| {
+                paths
+                    .iter()
+                    .any(|path| path.as_str().is_some_and(|path| path.starts_with("~/")))
+            })
+        {
+            return Ok(true);
+        }
+        if !source.is_root && mixed_dispatch_expression(&source.rendered) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn mixed_dispatch_expression(text: &str) -> bool {
+    static MIXED: OnceLock<Regex> = OnceLock::new();
+    let expr = MIXED.get_or_init(|| Regex::new(r"(?s)\{\{.*?\}\}").expect("static regex"));
+    expr.find_iter(text).any(|tag| {
+        let words = || {
+            tag.as_str()
+                .split(|c: char| !c.is_alphanumeric() && c != '_')
+        };
+        words().any(|word| matches!(word, "vars" | "env"))
+            && crate::template::dispatch_names().any(|name| words().any(|word| word == name))
+    })
 }
 
 fn include_compat_error(err: &anyhow::Error) -> bool {
@@ -589,7 +630,7 @@ fn load_file(
         Some(toml::Value::Table(vars)) => vars.clone(),
         _ => toml::Table::new(),
     };
-    let rendered = prerender_with(&text, inherited, include_toml.as_deref())
+    let rendered = prerender_compat(&text, inherited, include_toml.as_deref(), !show_only)
         .with_context(|| format!("Tera pre-render failed for {}", path.display()))?;
     let mut own: toml::Table = if show_only {
         toml::Table::new()
@@ -611,6 +652,9 @@ fn load_file(
 /// scope (what `todoke config show --rendered` prints).
 pub fn prerender_file(path: &Path) -> Result<String> {
     match load_shared(teravars::ConfigSource::path(path)) {
+        Ok(loaded) if needs_compatibility(&loaded)? => {
+            Ok(load_file(path, &mut HashSet::new(), false)?.rendered)
+        }
         Ok(loaded) => Ok(loaded.rendered_root().expect("single root").to_owned()),
         Err(err) if include_compat_error(&err) => {
             let rendered = load_file(path, &mut HashSet::new(), true)?.rendered;
@@ -734,7 +778,16 @@ pub fn prerender(text: &str) -> Result<String> {
 }
 
 /// Compatibility renderer for paths and invalid TOML that v0.7 cannot load.
-fn prerender_with(text: &str, mut vars: toml::Table, include_toml: Option<&str>) -> Result<String> {
+fn prerender_with(text: &str, vars: toml::Table, include_toml: Option<&str>) -> Result<String> {
+    prerender_compat(text, vars, include_toml, false)
+}
+
+fn prerender_compat(
+    text: &str,
+    mut vars: toml::Table,
+    include_toml: Option<&str>,
+    bind_scalar: bool,
+) -> Result<String> {
     teravars::deep_merge(&mut vars, teravars::extract_vars(text)?);
 
     let mut tera = crate::template::new_engine();
@@ -749,7 +802,16 @@ fn prerender_with(text: &str, mut vars: toml::Table, include_toml: Option<&str>)
     let env_map: HashMap<String, String> = std::env::vars().collect();
     ctx.insert("env", &env_map);
 
-    let protected = defer_dispatch_exprs(text);
+    let protected = if bind_scalar {
+        for name in
+            crate::template::dispatch_names().filter(|name| !matches!(*name, "cap" | "passthrough"))
+        {
+            ctx.insert(name, &format!("{{{{ {name} }}}}"));
+        }
+        defer_dispatch_exprs(text, true)
+    } else {
+        defer_dispatch_exprs(text, false)
+    };
 
     // Preserve the full expression for the later dispatch pass.
     crate::template::render(&mut tera, &protected, &ctx).map(|rendered| restore_deferred(&rendered))
@@ -763,11 +825,12 @@ const DEFER_CLOSE: &str = "\u{E001}";
 
 /// Preserve whole runtime expressions in the diagnostic/legacy-path renderer.
 /// The shared loader handles deferral for normal configs.
-fn defer_dispatch_exprs(text: &str) -> String {
+fn defer_dispatch_exprs(text: &str, bind_scalar: bool) -> String {
     // Compiled once — pre-render is cold, but a `OnceLock` static avoids
     // recompiling on every config load and matches `input.rs`'s pattern.
     static MUSTACHE: OnceLock<Regex> = OnceLock::new();
     static DISPATCH_REF: OnceLock<Regex> = OnceLock::new();
+    static NON_SCALAR: OnceLock<Regex> = OnceLock::new();
     let mustache = MUSTACHE.get_or_init(|| Regex::new(r"(?s)\{\{.*?\}\}").expect("static regex"));
     let dispatch_ref = DISPATCH_REF.get_or_init(|| {
         Regex::new(&format!(
@@ -778,6 +841,11 @@ fn defer_dispatch_exprs(text: &str) -> String {
         ))
         .expect("static regex")
     });
+    let dispatch_ref = if bind_scalar {
+        NON_SCALAR.get_or_init(|| Regex::new(r"\b(?:cap|passthrough)\b").expect("static regex"))
+    } else {
+        dispatch_ref
+    };
     mustache
         .replace_all(text, |caps: &regex::Captures| {
             // `replace_all`'s closure `Replacer` is higher-ranked over the
@@ -1493,6 +1561,53 @@ listen = "{{ group ~ vars.suffix }}"
         assert_eq!(
             crate::template::render(&mut crate::template::new_engine(), template, &ctx).unwrap(),
             "g-ok"
+        );
+    }
+
+    #[test]
+    fn include_does_not_accept_config_relative_tilde_directory() {
+        let unique = format!("todoke-home-include-{}.toml", std::process::id());
+        let entry = format!("~/{unique}");
+        let home = BaseDirs::new().unwrap().home_dir().join(&unique);
+        assert!(!home.exists());
+        let dir = config_dir(&[
+            ("todoke.toml", &format!("include = [\"{entry}\"]\n")),
+            (&entry, "[todoke.x]\ncommand = \"wrong\"\n"),
+        ]);
+        let path = dir.join("todoke.toml");
+        let shared = load_shared(teravars::ConfigSource::path(path.as_path())).unwrap();
+        assert!(needs_compatibility(&shared).unwrap());
+        assert!(load(Some(&path)).is_err());
+        assert!(prerender_file(&path).is_err());
+    }
+
+    #[test]
+    fn mixed_dispatch_expression_retains_include_local_bindings() {
+        let dir = config_dir(&[
+            (
+                "todoke.toml",
+                "include = [\"a.toml\"]\n[vars]\nsuffix = \"root\"\n",
+            ),
+            (
+                "a.toml",
+                r#"
+[vars]
+suffix = "local"
+[todoke.x]
+command = "echo"
+listen = "{{ group ~ vars.suffix }}"
+"#,
+            ),
+        ]);
+        let cfg = load(Some(&dir.join("todoke.toml"))).unwrap();
+        assert_eq!(cfg.raw.vars["suffix"].as_str(), Some("root"));
+        let mut ctx = teravars::Context::new();
+        ctx.insert("vars", &cfg.raw.vars);
+        ctx.insert("group", "g-");
+        let template = cfg.raw.todoke["x"].listen.as_deref().unwrap();
+        assert_eq!(
+            crate::template::render(&mut crate::template::new_engine(), template, &ctx).unwrap(),
+            "g-local"
         );
     }
 
