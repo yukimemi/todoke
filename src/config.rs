@@ -473,6 +473,12 @@ pub fn load(explicit: Option<&Path>) -> Result<ResolvedConfig> {
 // defers mixed expressions without capturing source-local bindings.
 fn needs_compatibility(loaded: &teravars::RenderedConfig) -> Result<bool> {
     for source in &loaded.sources {
+        if let Some(path) = source.id.as_path() {
+            let raw = std::fs::read_to_string(path)?;
+            if raw.contains("{%") && compatibility_vars(&raw)?.1 {
+                return Ok(true);
+            }
+        }
         let table: toml::Table = toml::from_str(&source.rendered)?;
         if table
             .get("include")
@@ -540,6 +546,10 @@ fn compatibility_vars(text: &str) -> Result<(toml::Table, bool)> {
 /// Alternative loader that parses from an explicit string (useful for tests).
 pub fn load_from_str(text: &str) -> Result<ResolvedConfig> {
     let raw = match load_shared(teravars::ConfigSource::string("<config>", text)) {
+        Ok(_) if compatibility_vars(text)?.1 => {
+            let rendered = prerender_compat(text, toml::Table::new(), None, true)?;
+            toml::from_str(&rendered).context("failed to parse TOML")?
+        }
         Ok(loaded) => parse_shared(loaded)?,
         Err(err) if local_binding_error(&err) || compatibility_vars(text)?.1 => {
             let rendered = prerender_compat(text, toml::Table::new(), None, true)?;
@@ -824,7 +834,7 @@ fn resolve_include(including: &Path, entry: &str) -> Result<PathBuf> {
 
 /// Render the embedded config through the same loader used for dispatch.
 pub fn prerender(text: &str) -> Result<String> {
-    if teravars::strip_toml_comments(text) != text {
+    if teravars::strip_toml_comments(text) != text || compatibility_vars(text)?.1 {
         return prerender_with(text, toml::Table::new(), None);
     }
     let mut loaded = load_shared(teravars::ConfigSource::string("<config>", text))?;
@@ -1681,6 +1691,21 @@ command = "{{ vars.cmd }}"
                 .unwrap()
                 .contains("command = \"echo\"")
         );
+        let text = text.replace(
+            r#"command = "{{ vars.cmd }}""#,
+            r#"command = '{{ vars.cmd | default(value="fallback") }}'"#,
+        );
+        std::fs::write(&path, &text).unwrap();
+        assert_eq!(load(Some(&path)).unwrap().raw.todoke["x"].command, "echo");
+        assert_eq!(
+            load_from_str(&text).unwrap().raw.todoke["x"].command,
+            "echo"
+        );
+        assert!(prerender_file(&path).unwrap().contains("command = 'echo'"));
+        assert!(prerender(&text).unwrap().contains("command = 'echo'"));
+        std::fs::write(dir.join("child.toml"), &text).unwrap();
+        std::fs::write(&path, "include = [\"child.toml\"]\n").unwrap();
+        assert_eq!(load(Some(&path)).unwrap().raw.todoke["x"].command, "echo");
     }
 
     #[test]
