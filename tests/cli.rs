@@ -538,7 +538,8 @@ fn config_show_rendered_warns_only_for_invalid_toml() {
     let dir = temp_dir();
     let config = dir.join("todoke.toml");
     write_file(&dir.join("local.toml"), "[vars]\ncmd = \"echo\"\n");
-    let body = r#"include = ["local.toml"]
+    let body = r#"# user settings
+include = ["local.toml"] {# local settings #}
 [todoke.x]
 command = "{{ vars.cmd }}"
 listen = "{{ group ~ vars.cmd }}"
@@ -559,6 +560,7 @@ listen = "{{ group ~ vars.cmd }}"
         ]);
         assert!(ok, "stderr: {err}");
         assert!(out.contains("command = \"echo\""), "{out}");
+        assert!(out.contains("# user settings"), "{out}");
         assert!(out.contains("{{ group ~ vars.cmd }}"), "{out}");
         assert_eq!(out.contains("broken = ???"), invalid, "{out}");
         assert_eq!(

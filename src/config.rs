@@ -469,8 +469,8 @@ pub fn load(explicit: Option<&Path>) -> Result<ResolvedConfig> {
     ResolvedConfig::compile(raw)
 }
 
-// v0.7 does not expand ~, and defers mixed expressions without capturing
-// the bindings in scope when each source was rendered.
+// v0.7 does not expand ~, accumulates vars across sibling includes, and
+// defers mixed expressions without capturing source-local bindings.
 fn needs_compatibility(loaded: &teravars::RenderedConfig) -> Result<bool> {
     for source in &loaded.sources {
         let table: toml::Table = toml::from_str(&source.rendered)?;
@@ -481,6 +481,7 @@ fn needs_compatibility(loaded: &teravars::RenderedConfig) -> Result<bool> {
                 paths
                     .iter()
                     .any(|path| path.as_str().is_some_and(|path| path.starts_with("~/")))
+                    || paths.len() > 1
             })
         {
             return Ok(true);
@@ -608,6 +609,7 @@ fn load_file(
     let mut compat_include = false;
     let mut include_toml = None;
     if let Some(include) = include {
+        compat_include |= include.paths.len() > 1;
         let mut rendered_paths = Vec::with_capacity(include.paths.len());
         for entry in include.paths {
             let rendered =
@@ -655,15 +657,25 @@ pub fn prerender_file(path: &Path) -> Result<String> {
         Ok(loaded) if needs_compatibility(&loaded)? => {
             Ok(load_file(path, &mut HashSet::new(), false)?.rendered)
         }
-        Ok(loaded) => Ok(loaded.rendered_root().expect("single root").to_owned()),
-        Err(err) if include_compat_error(&err) => {
-            let rendered = load_file(path, &mut HashSet::new(), true)?.rendered;
-            if let Err(err) = toml::from_str::<toml::Table>(&rendered) {
-                eprintln!("warning: the rendered config is not valid TOML: {err}");
+        Ok(loaded) => {
+            let raw = std::fs::read_to_string(path)?;
+            if teravars::strip_toml_comments(&raw) != raw {
+                Ok(load_file(path, &mut HashSet::new(), true)?.rendered)
+            } else {
+                Ok(loaded.rendered_root().expect("single root").to_owned())
             }
-            Ok(rendered)
         }
-        Err(err) => Err(err),
+        Err(err) => match load_file(path, &mut HashSet::new(), true) {
+            Ok(loaded) if loaded.compat_include || include_compat_error(&err) => {
+                let rendered = loaded.rendered;
+                if let Err(err) = toml::from_str::<toml::Table>(&rendered) {
+                    eprintln!("warning: the rendered config is not valid TOML: {err}");
+                }
+                Ok(rendered)
+            }
+            Err(compat_err) if include_compat_error(&err) => Err(compat_err),
+            _ => Err(err),
+        },
     }
 }
 
@@ -687,6 +699,7 @@ fn extract_include(text: &str) -> Result<Option<Include>> {
     let mut at_start = true;
     let mut depth = 0usize;
     let mut offset = 0;
+    let mut assignment_end = None;
     let mut source = Source::new(text);
     let mut tokens = source.lex().peekable();
     while let Some(token) = tokens.next() {
@@ -697,7 +710,8 @@ fn extract_include(text: &str) -> Result<Option<Include>> {
                 if found.is_some() {
                     return Err(anyhow!("duplicate `include` key"));
                 }
-                let raw = text[begin..start].trim_end_matches([' ', '\t']);
+                let end = assignment_end.take().unwrap_or(start);
+                let raw = text[begin..end].trim_end_matches([' ', '\t']);
                 let root: Root = toml::from_str(raw)
                     .context(r#"expected an array of paths, e.g. include = ["local.toml"]"#)?;
                 found = Some(Include {
@@ -722,6 +736,9 @@ fn extract_include(text: &str) -> Result<Option<Include>> {
                 _ => "",
             };
             if !close.is_empty() {
+                if close == "#}" && depth == 0 && assignment.is_some() {
+                    assignment_end.get_or_insert(start);
+                }
                 let Some(end) = text[start + 2..].find(close) else {
                     break; // pre-render reports the unclosed tag
                 };
@@ -773,6 +790,9 @@ fn resolve_include(including: &Path, entry: &str) -> Result<PathBuf> {
 
 /// Render the embedded config through the same loader used for dispatch.
 pub fn prerender(text: &str) -> Result<String> {
+    if teravars::strip_toml_comments(text) != text {
+        return prerender_with(text, toml::Table::new(), None);
+    }
     let mut loaded = load_shared(teravars::ConfigSource::string("<config>", text))?;
     Ok(loaded.sources.pop().expect("single root").rendered)
 }
@@ -1509,6 +1529,74 @@ command = "echo"
     }
 
     #[test]
+    fn sibling_includes_do_not_inherit_each_others_vars() {
+        let dir = config_dir(&[
+            ("todoke.toml", "include = [\"a.toml\", \"b.toml\"]\n"),
+            ("a.toml", "[vars]\nsuffix = \"a\"\n"),
+            (
+                "b.toml",
+                r#"
+[todoke.x]
+command = '{{ vars.suffix | default(value="b") }}'
+"#,
+            ),
+        ]);
+        let cfg = load(Some(&dir.join("todoke.toml"))).unwrap();
+        assert_eq!(cfg.raw.todoke["x"].command, "b");
+        assert_eq!(cfg.raw.vars["suffix"].as_str(), Some("a"));
+        std::fs::write(
+            dir.join("b.toml"),
+            r#"
+[todoke.x]
+{% if vars.suffix is defined %}
+command = "{{ vars.missing }}"
+{% else %}
+command = "b"
+{% endif %}
+"#,
+        )
+        .unwrap();
+        let path = dir.join("todoke.toml");
+        assert_eq!(load(Some(&path)).unwrap().raw.todoke["x"].command, "b");
+        assert!(prerender_file(&path).is_ok());
+    }
+
+    #[test]
+    fn home_include_accepts_trailing_tera_comment() {
+        let dir = config_dir(&[("a.toml", "[todoke.x]\ncommand = \"echo\"\n")]);
+        let target = dir.join("a.toml");
+        let home = BaseDirs::new().unwrap();
+        let home = home.home_dir();
+        let relative = home
+            .ancestors()
+            .enumerate()
+            .find_map(|(depth, ancestor)| {
+                let tail = target.strip_prefix(ancestor).ok()?;
+                let mut relative: PathBuf = std::iter::repeat_n("..", depth).collect();
+                relative.push(tail);
+                Some(relative)
+            })
+            .unwrap_or(target);
+        let entry = format!("~/{}", relative.to_string_lossy().replace('\\', "/"));
+        let path = dir.join("todoke.toml");
+        std::fs::write(
+            &path,
+            format!("include = [\"{entry}\"] {{# local settings #}}\n"),
+        )
+        .unwrap();
+        let cfg = load(Some(&path)).unwrap();
+        assert_eq!(cfg.raw.todoke["x"].command, "echo");
+        assert!(prerender_file(&path).is_ok());
+    }
+
+    #[test]
+    fn rendered_embedded_default_preserves_comments() {
+        let rendered = prerender(DEFAULT_CONFIG_TOML).unwrap();
+        assert!(rendered.contains("# todoke default config."));
+        assert!(!rendered.contains("{% if is_windows() %}"));
+    }
+
+    #[test]
     fn include_rejects_hard_link_duplicates() {
         let dir = config_dir(&[
             ("todoke.toml", "include = [\"a.toml\", \"b.toml\"]\n"),
@@ -1524,7 +1612,7 @@ command = "echo"
         let dir = config_dir(&[
             (
                 "todoke.toml",
-                r#"include = ["a.toml"]
+                r#"include = ["a.toml"] {# local settings #}
 [todoke.x]
 command = "{{ vars.cmd }}"
 listen = "{{ group ~ vars.cmd }}"
