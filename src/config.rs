@@ -458,7 +458,7 @@ pub fn load(explicit: Option<&Path>) -> Result<ResolvedConfig> {
         }
         Ok(loaded) => parse_shared(loaded),
         Err(err) => match load_file(&path, &mut HashSet::new(), false) {
-            Ok(loaded) if loaded.compat_include => {
+            Ok(loaded) if loaded.compat_include || local_binding_error(&err) => {
                 loaded.table.try_into().context("failed to parse TOML")
             }
             Err(compat_err) if include_compat_error(&err) => return Err(compat_err),
@@ -513,10 +513,41 @@ fn include_compat_error(err: &anyhow::Error) -> bool {
     )
 }
 
+fn local_binding_error(err: &anyhow::Error) -> bool {
+    matches!(
+        err.downcast_ref::<teravars::Error>(),
+        Some(teravars::Error::Render(message))
+            if message.contains("cannot be mixed with a load-time local variable")
+    )
+}
+
+// The shared extractor intentionally skips conditional sections. Existing
+// todoke configs can reference vars declared inside those sections.
+fn compatibility_vars(text: &str) -> Result<(toml::Table, bool)> {
+    static CONTROL_LINE: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(r"(?m)^[ \t]*\{%[^\r\n]*?%\}[ \t]*\r?$").expect("static regex")
+    });
+    let vars = teravars::extract_vars(text)?;
+    let cleaned = CONTROL_LINE.replace_all(text, "");
+    if let Ok(legacy) = teravars::extract_vars(&cleaned) {
+        if legacy != vars {
+            return Ok((legacy, true));
+        }
+    }
+    Ok((vars, false))
+}
+
 /// Alternative loader that parses from an explicit string (useful for tests).
 pub fn load_from_str(text: &str) -> Result<ResolvedConfig> {
-    let loaded = load_shared(teravars::ConfigSource::string("<config>", text))?;
-    ResolvedConfig::compile(parse_shared(loaded)?)
+    let raw = match load_shared(teravars::ConfigSource::string("<config>", text)) {
+        Ok(loaded) => parse_shared(loaded)?,
+        Err(err) if local_binding_error(&err) || compatibility_vars(text)?.1 => {
+            let rendered = prerender_compat(text, toml::Table::new(), None, true)?;
+            toml::from_str(&rendered).context("failed to parse TOML")?
+        }
+        Err(err) => return Err(err),
+    };
+    ResolvedConfig::compile(raw)
 }
 
 fn parse_shared(loaded: teravars::RenderedConfig) -> Result<Config> {
@@ -606,7 +637,7 @@ fn load_file(
     let include = extract_include(&text).with_context(include_context)?;
 
     let mut table = toml::Table::new();
-    let mut compat_include = false;
+    let mut compat_include = compatibility_vars(&text)?.1;
     let mut include_toml = None;
     if let Some(include) = include {
         compat_include |= include.paths.len() > 1;
@@ -664,6 +695,9 @@ pub fn prerender_file(path: &Path) -> Result<String> {
             } else {
                 Ok(loaded.rendered_root().expect("single root").to_owned())
             }
+        }
+        Err(err) if local_binding_error(&err) => {
+            Ok(load_file(path, &mut HashSet::new(), false)?.rendered)
         }
         Err(err) => match load_file(path, &mut HashSet::new(), true) {
             Ok(loaded) if loaded.compat_include || include_compat_error(&err) => {
@@ -808,7 +842,7 @@ fn prerender_compat(
     include_toml: Option<&str>,
     bind_scalar: bool,
 ) -> Result<String> {
-    teravars::deep_merge(&mut vars, teravars::extract_vars(text)?);
+    teravars::deep_merge(&mut vars, compatibility_vars(text)?.0);
 
     let mut tera = crate::template::new_engine();
     let mut ctx = teravars::Context::new();
@@ -1627,6 +1661,48 @@ invalid = ???
         assert!(rendered.contains("command = \"echo\""), "{rendered}");
         assert!(rendered.contains("{{ group ~ vars.cmd }}"), "{rendered}");
         assert!(rendered.contains("invalid = ???"), "{rendered}");
+    }
+
+    #[test]
+    fn conditional_vars_supply_load_time_bindings() {
+        let text = r#"{% if true %}
+[vars]
+cmd = "echo"
+{% endif %}
+[todoke.x]
+command = "{{ vars.cmd }}"
+"#;
+        let dir = config_dir(&[("todoke.toml", text)]);
+        let path = dir.join("todoke.toml");
+        assert_eq!(load(Some(&path)).unwrap().raw.todoke["x"].command, "echo");
+        assert_eq!(load_from_str(text).unwrap().raw.todoke["x"].command, "echo");
+        assert!(
+            prerender_file(&path)
+                .unwrap()
+                .contains("command = \"echo\"")
+        );
+    }
+
+    #[test]
+    fn mixed_dispatch_expression_retains_tera_local() {
+        let text = r#"{% set suffix = "local" %}
+[todoke.x]
+command = "echo"
+listen = '{{ group ~ suffix }}'
+"#;
+        let dir = config_dir(&[("todoke.toml", text)]);
+        let path = dir.join("todoke.toml");
+        for cfg in [load(Some(&path)).unwrap(), load_from_str(text).unwrap()] {
+            let mut ctx = teravars::Context::new();
+            ctx.insert("group", "g-");
+            let template = cfg.raw.todoke["x"].listen.as_deref().unwrap();
+            assert_eq!(
+                crate::template::render(&mut crate::template::new_engine(), template, &ctx)
+                    .unwrap(),
+                "g-local"
+            );
+        }
+        assert!(prerender_file(&path).unwrap().contains("{{ group }}local"));
     }
 
     #[test]
