@@ -122,6 +122,32 @@ const EMPTY_URL_KEYS: [&str; 6] = [
     "url_fragment",
 ];
 
+pub(crate) fn dispatch_names() -> impl Iterator<Item = &'static str> {
+    [
+        "input",
+        "input_type",
+        "command_path",
+        "command_dir",
+        "command_name",
+        "command_stem",
+        "command_ext",
+        "cwd",
+        "group",
+        "rule",
+        "cap",
+        "passthrough",
+    ]
+    .into_iter()
+    .chain(EMPTY_FILE_KEYS)
+    .chain(EMPTY_URL_KEYS)
+}
+
+pub(crate) fn dispatch_load_options() -> teravars::LoadOptions {
+    dispatch_names().fold(teravars::LoadOptions::new(), |options, name| {
+        options.defer(name)
+    })
+}
+
 /// Build a Tera context for a dispatch. When the input is `None` (e.g. the
 /// no-args invocation), all input-derived variables are empty strings.
 pub fn build_context(c: Context<'_>) -> TeraContext {
