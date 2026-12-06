@@ -483,7 +483,10 @@ fn load_report(source: teravars::ConfigSource<'_>) -> teravars::LoadReport {
     )
 }
 
-fn load_error(err: teravars::Error, diagnostics: &[teravars::LoadDiagnostic]) -> anyhow::Error {
+fn load_error(
+    err: teravars::Error,
+    mut diagnostics: Vec<teravars::LoadDiagnostic>,
+) -> anyhow::Error {
     let prefix = match &err {
         teravars::Error::IncludeCycle { .. } => "config file is included more than once",
         teravars::Error::Io(_) => "failed to read config file",
@@ -499,11 +502,20 @@ fn load_error(err: teravars::Error, diagnostics: &[teravars::LoadDiagnostic]) ->
         }
         _ => "Tera pre-render failed",
     };
-    let mut err = anyhow::Error::new(err).context(prefix);
-    if let Some(diagnostic) = diagnostics.last() {
-        for location in diagnostic.included_from.iter().rev() {
-            err = err.context(format!("included from {}", location.source));
+    let diagnostic = diagnostics.pop();
+    let (mut err, ancestry) = match diagnostic {
+        Some(diagnostic) => {
+            let err = match diagnostic.kind {
+                teravars::DiagnosticKind::RenderedToml(error) => anyhow::Error::new(error)
+                    .context(format!("{}: {prefix}", diagnostic.location.source)),
+                _ => anyhow::Error::new(err).context(prefix),
+            };
+            (err, diagnostic.included_from)
         }
+        None => (anyhow::Error::new(err).context(prefix), Vec::new()),
+    };
+    for location in ancestry.iter().rev() {
+        err = err.context(format!("included from {}", location.source));
     }
     err
 }
@@ -511,7 +523,7 @@ fn load_error(err: teravars::Error, diagnostics: &[teravars::LoadDiagnostic]) ->
 fn load_shared(source: teravars::ConfigSource<'_>) -> Result<teravars::RenderedConfig> {
     let report = load_report(source);
     match report.error {
-        Some(err) => Err(load_error(err, &report.diagnostics)),
+        Some(err) => Err(load_error(err, report.diagnostics)),
         None => Ok(report.rendered),
     }
 }
@@ -537,7 +549,7 @@ fn prerender_source(source: teravars::ConfigSource<'_>) -> Result<String> {
         {
             eprintln!("warning: the rendered config is not valid TOML: {error}");
         } else {
-            return Err(load_error(err, &report.diagnostics));
+            return Err(load_error(err, report.diagnostics));
         }
     }
     report
@@ -1158,6 +1170,33 @@ to = "gui"
         assert_eq!(cfg.raw.todoke["x"].command, "echo");
         let rendered: toml::Table = toml::from_str(&prerender_file(&path).unwrap()).unwrap();
         assert_eq!(rendered["include"][0].as_str(), Some(name));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn include_accepts_literal_windows_backslash_paths() {
+        let dir = config_dir(&[
+            ("todoke.toml", r#"include = ['sub\local.toml']"#),
+            ("sub/local.toml", "[todoke.x]\ncommand = \"echo\"\n"),
+        ]);
+        let path = dir.join("todoke.toml");
+        assert_eq!(load(Some(&path)).unwrap().raw.todoke["x"].command, "echo");
+        let rendered: toml::Table = toml::from_str(&prerender_file(&path).unwrap()).unwrap();
+        assert_eq!(rendered["include"][0].as_str(), Some(r"sub\local.toml"));
+    }
+
+    #[test]
+    fn load_reports_restored_rendered_toml_error() {
+        let text = "[todoke.x]\ncommand = \"echo\"\nlisten = '{{ group }}' broken\n";
+        let dir = config_dir(&[("todoke.toml", text)]);
+        let path = dir.join("todoke.toml");
+        let rendered = prerender_file(&path).unwrap();
+        let expected = toml::from_str::<toml::Table>(&rendered)
+            .unwrap_err()
+            .to_string();
+        let err = format!("{:#}", load(Some(&path)).unwrap_err());
+        assert!(err.contains(&expected), "{err}\nexpected: {expected}");
+        assert!(err.contains("{{ group }}"), "{err}");
     }
 
     #[test]
