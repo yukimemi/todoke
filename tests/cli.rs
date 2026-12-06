@@ -572,6 +572,34 @@ listen = "{{ group ~ vars.cmd }}"
 }
 
 #[test]
+fn config_show_rendered_reports_invalid_vars() {
+    let dir = temp_dir();
+    let config = dir.join("todoke.toml");
+    write_file(
+        &config,
+        "[vars]\nbroken = ???\n[todoke.x]\ncommand = \"{{ 'echo' }}\"\n",
+    );
+    let (ok, out, err) = run_with(&[
+        "--todoke-config",
+        &config.to_string_lossy(),
+        "config",
+        "show",
+        "--rendered",
+    ]);
+    assert!(ok, "{err}");
+    assert!(
+        out.contains("broken = ???") && out.contains("command = \"echo\""),
+        "{out}"
+    );
+    assert!(
+        err.contains("warning: the rendered config is not valid TOML"),
+        "{err}"
+    );
+    let (ok, _, err) = run_with(&["--todoke-config", &config.to_string_lossy(), "doctor"]);
+    assert!(!ok && err.contains("failed to parse TOML"), "{err}");
+}
+
+#[test]
 fn config_init_writes_default_when_missing() {
     let dir = temp_dir();
     let config = dir.join("subdir").join("todoke.toml");
