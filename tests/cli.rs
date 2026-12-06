@@ -534,6 +534,72 @@ fn config_show_rendered_runs_tera() {
 }
 
 #[test]
+fn config_show_rendered_warns_only_for_invalid_toml() {
+    let dir = temp_dir();
+    let config = dir.join("todoke.toml");
+    write_file(&dir.join("local.toml"), "[vars]\ncmd = \"echo\"\n");
+    let body = r#"# user settings
+include = ["local.toml"] {# local settings #}
+[todoke.x]
+command = "{{ vars.cmd }}"
+listen = "{{ group ~ vars.cmd }}"
+"#;
+    for invalid in [false, true] {
+        let text = if invalid {
+            format!("{body}broken = ???\n")
+        } else {
+            body.to_owned()
+        };
+        write_file(&config, &text);
+        let (ok, out, err) = run_with(&[
+            "--todoke-config",
+            &config.to_string_lossy(),
+            "config",
+            "show",
+            "--rendered",
+        ]);
+        assert!(ok, "stderr: {err}");
+        assert!(out.contains("command = \"echo\""), "{out}");
+        assert!(out.contains("# user settings"), "{out}");
+        assert!(out.contains("{{ group ~ vars.cmd }}"), "{out}");
+        assert_eq!(out.contains("broken = ???"), invalid, "{out}");
+        assert_eq!(
+            err.contains("warning: the rendered config is not valid TOML"),
+            invalid,
+            "{err}"
+        );
+    }
+}
+
+#[test]
+fn config_show_rendered_reports_invalid_vars() {
+    let dir = temp_dir();
+    let config = dir.join("todoke.toml");
+    write_file(
+        &config,
+        "[vars]\nbroken = ???\n[todoke.x]\ncommand = \"{{ 'echo' }}\"\n",
+    );
+    let (ok, out, err) = run_with(&[
+        "--todoke-config",
+        &config.to_string_lossy(),
+        "config",
+        "show",
+        "--rendered",
+    ]);
+    assert!(ok, "{err}");
+    assert!(
+        out.contains("broken = ???") && out.contains("command = \"echo\""),
+        "{out}"
+    );
+    assert!(
+        err.contains("warning: the rendered config is not valid TOML"),
+        "{err}"
+    );
+    let (ok, _, err) = run_with(&["--todoke-config", &config.to_string_lossy(), "doctor"]);
+    assert!(!ok && err.contains("failed to parse TOML"), "{err}");
+}
+
+#[test]
 fn config_init_writes_default_when_missing() {
     let dir = temp_dir();
     let config = dir.join("subdir").join("todoke.toml");
