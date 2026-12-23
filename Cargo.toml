@@ -50,7 +50,7 @@ tracing = "0.1.45"
 tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
 
 [target.'cfg(unix)'.dependencies]
-libc = "0.2.191"
+libc = "0.2.192"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.101.0", features = [
