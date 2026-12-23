@@ -44,7 +44,7 @@ supports-color = "3.0.2"
 teravars = { version = "0.14.0", features = ["merge"] }
 url = "2.5.9"
 thiserror = "2.0.21"
-tokio = { version = "1.54.2", features = ["full"] }
+tokio = { version = "1.55.0", features = ["full"] }
 toml = "1.2.3"
 tracing = "0.1.45"
 tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
