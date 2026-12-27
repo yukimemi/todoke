@@ -232,6 +232,29 @@ mode = "remote"
 One target definition, three valid command lines. Adding a new wrapper in
 the future is one entry in `wrapper_guis`.
 
+### Recipe: bring the running GUI to the front
+
+When a file is opened in an already running nvim, its window stays where it
+was. On Windows, `raise_window = true` restores it (if minimized) and brings it
+to the front. `after_remote` lists Ex commands to run after such a remote
+dispatch, which also covers other platforms:
+
+```toml
+[todoke.gui]
+kind = "neovim"
+command = "neovide"
+listen = '{% if is_windows() %}\\.\pipe\nvim-todoke-{{ group }}{% else %}/tmp/nvim-todoke-{{ group }}.sock{% endif %}'
+raise_window = true
+after_remote = ["NeovideFocus"]
+```
+
+Both apply only to `kind = "neovim"` and only when a running instance was reused.
+The commands are templated like `args`; one that fails to render or run is logged
+and skipped without failing the dispatch. `raise_window` finds the window through
+the nvim process and its parents, so a UI attached from a separate process
+(`--remote-ui`) is not raised. On Windows todoke also passes its foreground permission on before
+every dispatch, so the receiving application is allowed to raise its window.
+
 ### Recipe: categorized `match` patterns
 
 `match` accepts either a single regex string or an array. The array form

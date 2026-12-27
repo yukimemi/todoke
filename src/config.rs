@@ -82,6 +82,16 @@ pub struct Target {
     pub command: String,
     #[serde(default)]
     pub listen: Option<String>,
+    /// `kind = "neovim"` only: Ex commands sent over RPC after a remote
+    /// dispatch opened the files in an *already running* nvim, e.g.
+    /// `["NeovideFocus"]`. Not run when todoke spawns a new instance.
+    #[serde(default)]
+    pub after_remote: Vec<String>,
+    /// `kind = "neovim"` only, Windows only: on a remote dispatch, restore (if
+    /// minimized) and foreground the window showing that nvim, before
+    /// `after_remote` runs.
+    #[serde(default)]
+    pub raise_window: bool,
     /// Per-mode arg lists. `args.default` (if present) is the fallback when
     /// the rule's `mode` has no matching key in this map.
     #[serde(default)]

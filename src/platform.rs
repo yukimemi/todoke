@@ -5,6 +5,152 @@ use std::process::Command;
 
 use anyhow::{Context, Result};
 
+/// Windows only lets the foreground process (or one it started) raise a
+/// window. todoke usually is such a process, but the GUI it hands off to is
+/// not, so pass the right on. Fails harmlessly when todoke doesn't hold it.
+pub fn allow_set_foreground() {
+    #[cfg(windows)]
+    // SAFETY: no pointers or handles are involved.
+    unsafe {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{ASFW_ANY, AllowSetForegroundWindow};
+        AllowSetForegroundWindow(ASFW_ANY);
+    }
+}
+
+/// Restore and foreground the window of `pid`, or of its nearest ancestor that
+/// has one (a GUI front-end runs nvim as a child). No-op outside Windows.
+pub fn raise_window_of(pid: u32) {
+    #[cfg(windows)]
+    window::raise(pid);
+    #[cfg(not(windows))]
+    let _ = pid;
+}
+
+/// The first of `pid` and its ancestors that owns a window. `parents` maps a
+/// pid to its parent pid and executable name. Stops at `explorer.exe`, whose
+/// windows belong to whoever merely launched the editor.
+#[cfg(any(windows, test))]
+fn window_owner(
+    mut pid: u32,
+    parents: &std::collections::HashMap<u32, (u32, String)>,
+    has_window: impl Fn(u32) -> bool,
+) -> Option<u32> {
+    // Bounded: reused pids can make the parent chain loop.
+    for _ in 0..8 {
+        let (parent, exe) = parents.get(&pid)?;
+        if exe.eq_ignore_ascii_case("explorer.exe") {
+            return None;
+        }
+        if has_window(pid) {
+            return Some(pid);
+        }
+        pid = *parent;
+    }
+    None
+}
+
+#[cfg(windows)]
+mod window {
+    use std::collections::HashMap;
+
+    use windows_sys::Win32::Foundation::{CloseHandle, HWND, INVALID_HANDLE_VALUE, LPARAM};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+        TH32CS_SNAPPROCESS,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GW_OWNER, GWL_EXSTYLE, GetWindow, GetWindowLongPtrW, GetWindowThreadProcessId,
+        IsIconic, IsWindowVisible, SW_RESTORE, SetForegroundWindow, ShowWindow, WS_EX_TOOLWINDOW,
+    };
+    use windows_sys::core::BOOL;
+
+    pub(super) fn raise(pid: u32) {
+        let mut windows: Vec<(u32, HWND)> = Vec::new();
+        // SAFETY: the callback only uses the Vec for the duration of the call.
+        unsafe { EnumWindows(Some(collect), &mut windows as *mut _ as LPARAM) };
+        let find = |pid| windows.iter().find(|(p, _)| *p == pid).map(|&(_, w)| w);
+        let owner = super::window_owner(pid, &processes(), |p| find(p).is_some());
+        let Some(hwnd) = owner.and_then(find) else {
+            tracing::warn!(pid, "raise_window: no window found for nvim");
+            return;
+        };
+        // SAFETY: a stale HWND makes these calls fail, nothing worse.
+        unsafe {
+            if IsIconic(hwnd) != 0 {
+                ShowWindow(hwnd, SW_RESTORE);
+            }
+            if SetForegroundWindow(hwnd) == 0 {
+                tracing::debug!(pid, "raise_window: SetForegroundWindow refused");
+            }
+        }
+    }
+
+    /// Collect the visible top-level application windows with their pids.
+    unsafe extern "system" fn collect(hwnd: HWND, out: LPARAM) -> BOOL {
+        // SAFETY: `out` is the Vec passed to EnumWindows above.
+        unsafe {
+            let tool = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW != 0;
+            if IsWindowVisible(hwnd) != 0 && GetWindow(hwnd, GW_OWNER).is_null() && !tool {
+                let mut pid = 0;
+                GetWindowThreadProcessId(hwnd, &mut pid);
+                (*(out as *mut Vec<(u32, HWND)>)).push((pid, hwnd));
+            }
+        }
+        1
+    }
+
+    fn processes() -> HashMap<u32, (u32, String)> {
+        let mut map = HashMap::new();
+        // SAFETY: `entry` is sized as the API requires and the handle is closed.
+        unsafe {
+            let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if snapshot == INVALID_HANDLE_VALUE {
+                return map;
+            }
+            let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+            entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
+            let mut more = Process32FirstW(snapshot, &mut entry);
+            while more != 0 {
+                let len = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(0);
+                let exe = String::from_utf16_lossy(&entry.szExeFile[..len]);
+                map.insert(entry.th32ProcessID, (entry.th32ParentProcessID, exe));
+                more = Process32NextW(snapshot, &mut entry);
+            }
+            CloseHandle(snapshot);
+        }
+        map
+    }
+}
+
+#[cfg(test)]
+mod window_owner_tests {
+    use super::window_owner;
+
+    fn tree(rows: &[(u32, u32, &str)]) -> std::collections::HashMap<u32, (u32, String)> {
+        rows.iter()
+            .map(|&(pid, parent, exe)| (pid, (parent, exe.to_string())))
+            .collect()
+    }
+
+    #[test]
+    fn walks_up_to_the_gui_but_not_into_explorer() {
+        let procs = tree(&[
+            (4, 3, "nvim.exe"),
+            (3, 2, "nvim.exe"),
+            (2, 1, "neovide.exe"),
+            (1, 0, "explorer.exe"),
+        ]);
+        assert_eq!(window_owner(4, &procs, |p| p <= 2), Some(2));
+        assert_eq!(window_owner(4, &procs, |p| p == 1), None);
+    }
+
+    #[test]
+    fn terminates_on_a_looping_parent_chain() {
+        let procs = tree(&[(1, 2, "a.exe"), (2, 1, "b.exe")]);
+        assert_eq!(window_owner(1, &procs, |_| false), None);
+    }
+}
+
 /// macOS: make `cmd` resolve and run with the user's login-shell `PATH`.
 ///
 /// When todoke is started by LaunchServices (file association, Dock) it only
