@@ -48,6 +48,10 @@ pub struct NeovimBackend {
     pub listen: String,
     pub args_remote: Vec<String>,
     pub args_new: Vec<String>,
+    /// Ex commands run after a remote dispatch reused a running nvim.
+    pub after_remote: Vec<String>,
+    /// Restore and foreground the running nvim's window (Windows only).
+    pub raise_window: bool,
     /// Raw flag-like argv (e.g. `+42`, `-c :set ft=gitcommit`) forwarded to
     /// nvim's start-up command line. Inserted before the file list so the
     /// classic `nvim +42 file.txt` layout is honored.
@@ -119,6 +123,19 @@ impl NeovimBackend {
                         nvim.command(&vim_cmd)
                             .await
                             .with_context(|| format!("failed to send :{vim_cmd}"))?;
+                    }
+                }
+                // The files are already open, so a failure from here on only warns.
+                if self.raise_window {
+                    match nvim.eval("getpid()").await.map(|v| v.as_u64()) {
+                        Ok(Some(pid)) => platform::raise_window_of(pid as u32),
+                        other => warn!(result = ?other, "cannot get nvim pid; window not raised"),
+                    }
+                }
+                for cmd in &self.after_remote {
+                    debug!(cmd = %cmd, "sending after_remote RPC");
+                    if let Err(e) = nvim.command(cmd).await {
+                        warn!(cmd = %cmd, error = %e, "after_remote command failed");
                     }
                 }
                 Ok(())

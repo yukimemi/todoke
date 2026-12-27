@@ -678,6 +678,81 @@ fn doctor_fails_for_broken_toml() {
 
 // --- neovim backend: spawn_detached_with_listen ---
 
+#[test]
+fn after_remote_runs_after_files_open_in_a_running_nvim() {
+    if Command::new("nvim").arg("--version").output().is_err() {
+        eprintln!("skipping after_remote test: nvim not available");
+        return;
+    }
+    let dir = temp_dir();
+    let id = dir.file_name().unwrap().to_string_lossy().into_owned();
+    let listen = if cfg!(windows) {
+        format!(r"\\.\pipe\todoke-after-remote-{id}")
+    } else {
+        std::env::temp_dir()
+            .join(format!("tar-{}.sock", std::process::id()))
+            .to_string_lossy()
+            .into_owned()
+    };
+    let cfg = dir.join("todoke.toml");
+    write_file(
+        &cfg,
+        &format!(
+            r#"
+[todoke.nvim]
+kind = "neovim"
+command = "nvim"
+listen = '{listen}'
+after_remote = ["NoSuchCommand", "let g:after = expand('%:t') .. ':{{{{ group }}}}'"]
+
+[[rules]]
+match = '.*'
+to = "nvim"
+group = "default"
+mode = "remote"
+"#
+        ),
+    );
+    let target = dir.join("opened.txt");
+    write_file(&target, "x");
+
+    let mut server = Command::new("nvim")
+        .args(["--headless", "--clean", "--listen", &listen])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let expr = |e: &str| {
+        Command::new("nvim")
+            .args(["--headless", "--server", &listen, "--remote-expr", e])
+            .output()
+            .map(|o| {
+                // `--remote-expr` prints to stdout or stderr depending on the nvim build.
+                let mut s = String::from_utf8_lossy(&o.stdout).into_owned();
+                s.push_str(&String::from_utf8_lossy(&o.stderr));
+                (o.status.success(), s.trim().to_string())
+            })
+            .unwrap_or_default()
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !expr("1").0 && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+
+    let (ok, _, stderr) = run_with(&[
+        "--todoke-config",
+        cfg.to_str().unwrap(),
+        target.to_str().unwrap(),
+    ]);
+    let after = expr("get(g:, 'after', 'unset')").1;
+    let _ = server.kill();
+    let _ = server.wait();
+
+    assert!(ok, "a failing hook must not fail the dispatch: {stderr}");
+    assert_eq!(after, "opened.txt:default");
+}
+
 /// When no nvim is listening yet, todoke exec()'s into `nvim --listen <socket>`
 /// on Unix so nvim inherits the terminal (hitori.vim singleton behaviour).
 /// In the test we have no TTY, so we pass `--headless` via args.remote.

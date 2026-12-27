@@ -757,6 +757,8 @@ fn resolve_target_name(
 }
 
 async fn run_plan(cfg: &ResolvedConfig, plan: Vec<Batch>) -> Result<()> {
+    // Before any handoff, so a running GUI that receives it may raise itself.
+    crate::platform::allow_set_foreground();
     let total = plan.len();
     let mut had_err = false;
     for (i, batch) in plan.into_iter().enumerate() {
@@ -848,6 +850,7 @@ async fn run_neovim(
 
     let args_remote = render_arg_list(tera, target.args_for("remote"), ctx)?;
     let args_new = render_arg_list(tera, target.args_for("new"), ctx)?;
+    let after_remote = render_arg_list(tera, &target.after_remote, ctx)?;
 
     info!(
         target = %batch.target_name,
@@ -865,6 +868,8 @@ async fn run_neovim(
         listen,
         args_remote,
         args_new,
+        after_remote,
+        raise_window: target.raise_window,
         passthrough: batch.passthrough_inputs.clone(),
         gui: target.gui,
         can_exec: is_last,
