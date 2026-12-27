@@ -48,8 +48,9 @@ pub struct NeovimBackend {
     pub listen: String,
     pub args_remote: Vec<String>,
     pub args_new: Vec<String>,
+    /// Ex commands run after a remote dispatch reused a running nvim.
+    pub after_remote: Vec<String>,
     /// Restore and foreground the running nvim's window (Windows only).
-    #[cfg_attr(not(windows), allow(dead_code))]
     pub raise_window: bool,
     /// Raw flag-like argv (e.g. `+42`, `-c :set ft=gitcommit`) forwarded to
     /// nvim's start-up command line. Inserted before the file list so the
@@ -75,15 +76,9 @@ pub struct NeovimBackend {
 }
 
 impl NeovimBackend {
-    pub async fn dispatch<'a>(
-        &self,
-        files: &[PathBuf],
-        mode: &str,
-        sync: bool,
-        after_remote: impl Iterator<Item = (&'a str, Result<String>)>,
-    ) -> Result<()> {
+    pub async fn dispatch(&self, files: &[PathBuf], mode: &str, sync: bool) -> Result<()> {
         match (mode, sync) {
-            ("remote", false) => self.dispatch_remote(files, after_remote).await,
+            ("remote", false) => self.dispatch_remote(files).await,
             ("new", false) => self.spawn_detached_fresh(files),
             ("new", true) => self.spawn_sync(files),
             ("remote", true) => {
@@ -98,7 +93,7 @@ impl NeovimBackend {
                 if s {
                     self.spawn_sync(files)
                 } else {
-                    self.dispatch_remote(files, after_remote).await
+                    self.dispatch_remote(files).await
                 }
             }
         }
@@ -108,11 +103,7 @@ impl NeovimBackend {
     /// each file (or `:enew` if the user invoked todoke with no files). On
     /// connect failure, spawn a detached nvim with `--listen` so the next
     /// remote dispatch finds it.
-    async fn dispatch_remote<'a>(
-        &self,
-        files: &[PathBuf],
-        after_remote: impl Iterator<Item = (&'a str, Result<String>)>,
-    ) -> Result<()> {
+    async fn dispatch_remote(&self, files: &[PathBuf]) -> Result<()> {
         if !self.passthrough.is_empty() {
             warn!(
                 passthrough = ?self.passthrough,
@@ -135,22 +126,15 @@ impl NeovimBackend {
                     }
                 }
                 // The files are already open, so a failure from here on only warns.
-                #[cfg(windows)]
                 if self.raise_window {
-                    if let Err(e) = raise_remote_window(&nvim).await {
-                        warn!(error = %e, "raise_window: could not raise nvim window");
+                    match nvim.eval("getpid()").await.map(|v| v.as_u64()) {
+                        Ok(Some(pid)) => platform::raise_window_of(pid as u32),
+                        other => warn!(result = ?other, "cannot get nvim pid; window not raised"),
                     }
                 }
-                for (template, cmd) in after_remote {
-                    let cmd = match cmd {
-                        Ok(cmd) => cmd,
-                        Err(e) => {
-                            warn!(template, error = %e, "after_remote template failed");
-                            continue;
-                        }
-                    };
+                for cmd in &self.after_remote {
                     debug!(cmd = %cmd, "sending after_remote RPC");
-                    if let Err(e) = nvim.command(&cmd).await {
+                    if let Err(e) = nvim.command(cmd).await {
                         warn!(cmd = %cmd, error = %e, "after_remote command failed");
                     }
                 }
@@ -256,104 +240,6 @@ impl NeovimBackend {
             Err(anyhow!("{} exited with status {}", self.command, status))
         }
     }
-}
-
-#[cfg(windows)]
-async fn raise_remote_window(nvim: &nvim_rs::Neovim<NvimWriter>) -> Result<()> {
-    // Only a stdio UI gives us a reason to look at nvim's ancestors.
-    let target = nvim
-        .exec_lua(
-            r#"
-local target = {}
-for _, ui in ipairs(vim.api.nvim_list_uis()) do
-    local channel = vim.api.nvim_get_chan_info(ui.chan)
-    local attributes = (channel.client or {}).attributes or {}
-    local hwnd = tonumber(attributes.windowid)
-    if hwnd and hwnd > 0 then
-        target.window = target.window or hwnd
-    end
-    if channel.stream == 'stdio' then
-        target.pid = vim.fn.getpid()
-    elseif channel.stream == 'socket' then
-        target.socket = true
-    end
-end
-return target
-"#,
-            vec![],
-        )
-        .await
-        .context("locating nvim UI")?;
-    let field = |key| {
-        target
-            .as_map()?
-            .iter()
-            .find_map(|(k, v)| (k.as_str() == Some(key)).then_some(v))
-    };
-    if let Some(hwnd) = field("window").and_then(|v| v.as_u64()) {
-        if platform::raise_window_id(hwnd as usize) {
-            return Ok(());
-        }
-    }
-    if let Some(pid) = field("pid").and_then(|v| v.as_u64()) {
-        if platform::raise_window_of(pid as u32) {
-            return Ok(());
-        }
-    }
-
-    if field("socket").and_then(|v| v.as_bool()) == Some(true) && probe_window_title(nvim).await? {
-        return Ok(());
-    }
-
-    anyhow::bail!("no window found for the attached UI")
-}
-
-#[cfg(windows)]
-async fn probe_window_title(nvim: &nvim_rs::Neovim<NvimWriter>) -> Result<bool> {
-    // Make the UI identify itself even if the user normally keeps 'title' off.
-    // The timer restores the options if the dispatcher goes away mid-probe.
-    const PROBE: &str = r#"
-local marker, saved = ...
-local function restore(options)
-    if vim.o.titlestring == marker then
-        if not options[1] then
-            vim.o.title = false
-        end
-        vim.o.titlestring = options[2]
-        vim.cmd('redraw')
-    end
-end
-if saved then
-    restore(saved)
-    return
-end
-if vim.o.titlestring:match('^todoke%-raise%-%d+$') then
-    return
-end
-local options = { vim.o.title, vim.o.titlestring }
-vim.defer_fn(function() restore(options) end, 350)
-vim.o.titlestring = marker
-if not options[1] then
-    vim.o.title = true
-end
-vim.cmd('redraw')
-return options
-"#;
-
-    let title = format!("todoke-raise-{}", std::process::id());
-    let saved = nvim
-        .exec_lua(PROBE, vec![title.as_str().into()])
-        .await
-        .context("probing nvim window title")?;
-    if saved.is_nil() {
-        return Ok(false);
-    }
-
-    let raised = platform::raise_window_titled(&title).await;
-    nvim.exec_lua(PROBE, vec![title.into(), saved])
-        .await
-        .context("restoring nvim window title")?;
-    Ok(raised)
 }
 
 /// Path form that nvim `:edit` reliably accepts across platforms.

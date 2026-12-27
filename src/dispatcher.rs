@@ -850,10 +850,16 @@ async fn run_neovim(
 
     let args_remote = render_arg_list(tera, target.args_for("remote"), ctx)?;
     let args_new = render_arg_list(tera, target.args_for("new"), ctx)?;
+    // A broken hook must not stop the files from opening.
     let after_remote = target
         .after_remote
         .iter()
-        .map(|hook| (hook.as_str(), render(tera, hook, ctx)));
+        .filter_map(|hook| {
+            render(tera, hook, ctx)
+                .inspect_err(|e| warn!(hook = %hook, error = %e, "after_remote template failed"))
+                .ok()
+        })
+        .collect();
 
     info!(
         target = %batch.target_name,
@@ -871,14 +877,13 @@ async fn run_neovim(
         listen,
         args_remote,
         args_new,
+        after_remote,
         raise_window: target.raise_window,
         passthrough: batch.passthrough_inputs.clone(),
         gui: target.gui,
         can_exec: is_last,
     };
-    backend
-        .dispatch(&files, &batch.mode, batch.sync, after_remote)
-        .await
+    backend.dispatch(&files, &batch.mode, batch.sync).await
 }
 
 fn run_exec(
