@@ -260,45 +260,27 @@ impl NeovimBackend {
 
 #[cfg(windows)]
 async fn raise_remote_window(nvim: &nvim_rs::Neovim<NvimWriter>) -> Result<()> {
-    // A socket UI need not be related to the nvim process. Prefer its own
-    // window ID, or correlate it by a temporary title instead of guessing.
-    let title = format!("todoke-raise-{}", std::process::id());
+    // Only a stdio UI gives us a reason to look at nvim's ancestors.
     let target = nvim
         .exec_lua(
             r#"
-local marker = ...
-local socket_ui = false
-local uis = vim.api.nvim_list_uis()
-for _, ui in ipairs(uis) do
+local target = {}
+for _, ui in ipairs(vim.api.nvim_list_uis()) do
     local channel = vim.api.nvim_get_chan_info(ui.chan)
-    if channel.stream == 'socket' then
-        local attributes = (channel.client or {}).attributes or {}
-        local hwnd = tonumber(attributes.windowid)
-        if hwnd and hwnd > 0 then
-            return { window = hwnd }
-        end
-        socket_ui = true
+    local attributes = (channel.client or {}).attributes or {}
+    local hwnd = tonumber(attributes.windowid)
+    if hwnd and hwnd > 0 then
+        target.window = target.window or hwnd
+    end
+    if channel.stream == 'stdio' then
+        target.pid = vim.fn.getpid()
+    elseif channel.stream == 'socket' then
+        target.socket = true
     end
 end
-if not socket_ui then
-    return #uis > 0 and { pid = vim.fn.getpid() } or {}
-end
-
-local original = vim.o.titlestring
-if not vim.o.title or original:match('^todoke%-raise%-%d+$') then
-    return {}
-end
-vim.defer_fn(function()
-    if vim.o.titlestring == marker then
-        vim.o.titlestring = original
-        vim.cmd('redraw')
-    end
-end, 350)
-vim.o.titlestring = marker
-vim.cmd('redraw')
-return { original_title = original }
+return target
 "#,
-            vec![title.as_str().into()],
+            vec![],
         )
         .await
         .context("locating nvim UI")?;
@@ -312,30 +294,66 @@ return { original_title = original }
         if platform::raise_window_id(hwnd as usize) {
             return Ok(());
         }
-    } else if let Some(original) = field("original_title").and_then(|v| v.as_str()) {
-        let raised = platform::raise_window_titled(&title).await;
-        nvim.exec_lua(
-            r#"
-local marker, original = ...
-if vim.o.titlestring == marker then
-    vim.o.titlestring = original
-    vim.cmd('redraw')
-end
-"#,
-            vec![title.as_str().into(), original.into()],
-        )
-        .await
-        .context("restoring nvim window title")?;
-        if raised {
-            return Ok(());
-        }
-    } else if let Some(pid) = field("pid").and_then(|v| v.as_u64()) {
+    }
+    if let Some(pid) = field("pid").and_then(|v| v.as_u64()) {
         if platform::raise_window_of(pid as u32) {
             return Ok(());
         }
     }
 
+    if field("socket").and_then(|v| v.as_bool()) == Some(true) && probe_window_title(nvim).await? {
+        return Ok(());
+    }
+
     anyhow::bail!("no window found for the attached UI")
+}
+
+#[cfg(windows)]
+async fn probe_window_title(nvim: &nvim_rs::Neovim<NvimWriter>) -> Result<bool> {
+    // Make the UI identify itself even if the user normally keeps 'title' off.
+    // The timer restores the options if the dispatcher goes away mid-probe.
+    const PROBE: &str = r#"
+local marker, saved = ...
+local function restore(options)
+    if vim.o.titlestring == marker then
+        if not options[1] then
+            vim.o.title = false
+        end
+        vim.o.titlestring = options[2]
+        vim.cmd('redraw')
+    end
+end
+if saved then
+    restore(saved)
+    return
+end
+if vim.o.titlestring:match('^todoke%-raise%-%d+$') then
+    return
+end
+local options = { vim.o.title, vim.o.titlestring }
+vim.defer_fn(function() restore(options) end, 350)
+vim.o.titlestring = marker
+if not options[1] then
+    vim.o.title = true
+end
+vim.cmd('redraw')
+return options
+"#;
+
+    let title = format!("todoke-raise-{}", std::process::id());
+    let saved = nvim
+        .exec_lua(PROBE, vec![title.as_str().into()])
+        .await
+        .context("probing nvim window title")?;
+    if saved.is_nil() {
+        return Ok(false);
+    }
+
+    let raised = platform::raise_window_titled(&title).await;
+    nvim.exec_lua(PROBE, vec![title.into(), saved])
+        .await
+        .context("restoring nvim window title")?;
+    Ok(raised)
 }
 
 /// Path form that nvim `:edit` reliably accepts across platforms.

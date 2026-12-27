@@ -236,8 +236,10 @@ the future is one entry in `wrapper_guis`.
 
 When a file is opened in an already running nvim, its window stays where it
 was. On Windows, `raise_window = true` restores it (if minimized) and brings it
-to the front. A GUI attached independently to the server must report its
-window ID or display Neovim's title (`set title`) so todoke can identify it.
+to the front. A GUI attached independently to the server must report its window
+ID or respond to Neovim's title updates so todoke can identify it. The title
+probe temporarily enables title updates if needed and restores the settings
+before running any hooks.
 `after_remote` lists Ex commands to run after such a remote dispatch, which
 also covers other platforms:
 
