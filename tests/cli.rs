@@ -703,7 +703,11 @@ fn after_remote_runs_after_files_open_in_a_running_nvim() {
 kind = "neovim"
 command = "nvim"
 listen = '{listen}'
-after_remote = ["NoSuchCommand", "let g:after = expand('%:t') .. ':{{{{ group }}}}'"]
+after_remote = [
+    "let g:bad = {{{{ cap.name }}}}",
+    "NoSuchCommand",
+    "let g:after = expand('%:t') .. ':{{{{ group }}}}'",
+]
 
 [[rules]]
 match = '.*'
@@ -751,6 +755,43 @@ mode = "remote"
 
     assert!(ok, "a failing hook must not fail the dispatch: {stderr}");
     assert_eq!(after, "opened.txt:default");
+}
+
+#[test]
+fn after_remote_does_not_render_for_new_mode() {
+    if Command::new("nvim").arg("--version").output().is_err() {
+        eprintln!("skipping after_remote test: nvim not available");
+        return;
+    }
+    let dir = temp_dir();
+    let cfg = dir.join("todoke.toml");
+    write_file(
+        &cfg,
+        r#"
+[todoke.nvim]
+kind = "neovim"
+command = "nvim"
+listen = "unused"
+args.new = ["--headless", "--clean", "-c", 'lua io.write(vim.fn.expand("%:t"))', "-c", "qa!"]
+after_remote = ["let g:bad = {{ cap.name }}"]
+
+[[rules]]
+match = '.*'
+to = "nvim"
+mode = "new"
+sync = true
+"#,
+    );
+    let target = dir.join("opened.txt");
+    write_file(&target, "x");
+    let (ok, stdout, stderr) = run_with(&[
+        "--todoke-config",
+        cfg.to_str().unwrap(),
+        target.to_str().unwrap(),
+    ]);
+
+    assert!(ok, "{stderr}");
+    assert_eq!(stdout.trim(), "opened.txt");
 }
 
 /// When no nvim is listening yet, todoke exec()'s into `nvim --listen <socket>`

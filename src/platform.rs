@@ -17,14 +17,8 @@ pub fn allow_set_foreground() {
     }
 }
 
-/// Restore and foreground the window of `pid`, or of its nearest ancestor that
-/// has one (a GUI front-end runs nvim as a child). No-op outside Windows.
-pub fn raise_window_of(pid: u32) {
-    #[cfg(windows)]
-    window::raise(pid);
-    #[cfg(not(windows))]
-    let _ = pid;
-}
+#[cfg(windows)]
+pub use window::{raise_window_id, raise_window_of, raise_window_titled};
 
 /// The first of `pid` and its ancestors that owns a window. `parents` maps a
 /// pid to its parent pid and executable name. Stops at `explorer.exe`, whose
@@ -59,30 +53,57 @@ mod window {
         TH32CS_SNAPPROCESS,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GW_OWNER, GWL_EXSTYLE, GetWindow, GetWindowLongPtrW, GetWindowThreadProcessId,
-        IsIconic, IsWindowVisible, SW_RESTORE, SetForegroundWindow, ShowWindow, WS_EX_TOOLWINDOW,
+        EnumWindows, FindWindowW, GA_ROOT, GW_OWNER, GWL_EXSTYLE, GetAncestor, GetWindow,
+        GetWindowLongPtrW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, SW_RESTORE,
+        SetForegroundWindow, ShowWindow, WS_EX_TOOLWINDOW,
     };
     use windows_sys::core::BOOL;
 
-    pub(super) fn raise(pid: u32) {
+    /// Restore and foreground the window of `pid` or its GUI ancestor.
+    pub fn raise_window_of(pid: u32) -> bool {
         let mut windows: Vec<(u32, HWND)> = Vec::new();
         // SAFETY: the callback only uses the Vec for the duration of the call.
         unsafe { EnumWindows(Some(collect), &mut windows as *mut _ as LPARAM) };
         let find = |pid| windows.iter().find(|(p, _)| *p == pid).map(|&(_, w)| w);
         let owner = super::window_owner(pid, &processes(), |p| find(p).is_some());
-        let Some(hwnd) = owner.and_then(find) else {
-            tracing::warn!(pid, "raise_window: no window found for nvim");
-            return;
-        };
-        // SAFETY: a stale HWND makes these calls fail, nothing worse.
+        owner.and_then(find).is_some_and(raise)
+    }
+
+    pub fn raise_window_id(id: usize) -> bool {
+        // SAFETY: GetAncestor rejects invalid handles and resolves child windows.
+        let hwnd = unsafe { GetAncestor(id as HWND, GA_ROOT) };
+        raise(hwnd)
+    }
+
+    pub async fn raise_window_titled(title: &str) -> bool {
+        let title: Vec<u16> = title.encode_utf16().chain([0]).collect();
+        // The GUI handles Neovim's title event asynchronously.
+        let mut interval = tokio::time::interval(std::time::Duration::from_millis(15));
+        for _ in 0..12 {
+            interval.tick().await;
+            // SAFETY: the title is NUL-terminated and lives through the call.
+            let hwnd = unsafe { FindWindowW(std::ptr::null(), title.as_ptr()) };
+            if raise(hwnd) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn raise(hwnd: HWND) -> bool {
+        // SAFETY: User32 validates the opaque window handle.
         unsafe {
+            if hwnd.is_null() || IsWindowVisible(hwnd) == 0 {
+                return false;
+            }
             if IsIconic(hwnd) != 0 {
                 ShowWindow(hwnd, SW_RESTORE);
             }
             if SetForegroundWindow(hwnd) == 0 {
-                tracing::debug!(pid, "raise_window: SetForegroundWindow refused");
+                tracing::debug!("raise_window: SetForegroundWindow refused");
             }
         }
+        true
     }
 
     /// Collect the visible top-level application windows with their pids.

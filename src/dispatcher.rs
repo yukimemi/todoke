@@ -850,7 +850,10 @@ async fn run_neovim(
 
     let args_remote = render_arg_list(tera, target.args_for("remote"), ctx)?;
     let args_new = render_arg_list(tera, target.args_for("new"), ctx)?;
-    let after_remote = render_arg_list(tera, &target.after_remote, ctx)?;
+    let after_remote = target
+        .after_remote
+        .iter()
+        .map(|hook| (hook.as_str(), render(tera, hook, ctx)));
 
     info!(
         target = %batch.target_name,
@@ -868,13 +871,14 @@ async fn run_neovim(
         listen,
         args_remote,
         args_new,
-        after_remote,
         raise_window: target.raise_window,
         passthrough: batch.passthrough_inputs.clone(),
         gui: target.gui,
         can_exec: is_last,
     };
-    backend.dispatch(&files, &batch.mode, batch.sync).await
+    backend
+        .dispatch(&files, &batch.mode, batch.sync, after_remote)
+        .await
 }
 
 fn run_exec(
