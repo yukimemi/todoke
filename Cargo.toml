@@ -34,7 +34,7 @@ anyhow = "1.0.105"
 clap = { version = "4.6.10", features = ["derive", "env"] }
 clap_complete = "4.6.12"
 directories = "6.0.0"
-kaishin = "0.7.5"
+kaishin = "0.7.6"
 nvim-rs = { version = "0.10.0", features = ["use_tokio"] }
 owo-colors = "4.4.1"
 regex = "1.13.2"
